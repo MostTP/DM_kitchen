@@ -12,7 +12,7 @@ npm install
 
 2. Copy `.env.example` to `.env.local` and add your Supabase and Paystack credentials. SMTP is optional; confirmation emails are disabled until its settings are filled in.
 
-3. Apply `migrations/001_create_orders.sql`, then `migrations/002_order_accounts.sql` in the Supabase SQL editor.
+3. Apply `migrations/001_create_orders.sql`, `migrations/002_order_accounts.sql`, then `migrations/003_payment_recovery.sql` in the Supabase SQL editor.
 
 4. Start the Next.js frontend and integrated API together:
 
@@ -33,4 +33,5 @@ Open `http://localhost:3000`. API routes are served under `/api/*` by Next.js; a
 - The admin operations dashboard summarizes, searches, filters, and updates recent orders. For delivery, staff enter the customer's Order ID in the verification panel; only an existing, payment-confirmed order receives a short-lived verification token, and the API requires it before the order can be marked out for delivery. Orders must be out for delivery before they can be completed.
 - Orders are tied to the authenticated Supabase user. The account page lists their order IDs and statuses without requiring manual ID entry. Migration `002_order_accounts.sql` links existing orders to matching Supabase account emails.
 - Configure the Paystack webhook URL as `https://your-domain.example/api/paystack/webhook` on the deployed Next.js domain. It runs in the same deployment as the frontend.
+- Payment initialization is idempotent per checkout attempt. The server rebuilds order lines and totals from the shared catalog; it does not trust prices or totals submitted by the browser. Keep the same attempt key when retrying a request with an unknown result; the app reuses the saved order and authorization URL. After returning from Paystack, the app verifies payment server-side and offers status retry or resuming the same payment attempt when confirmation is delayed. Customers can also resume or check pending payments from their account order history.
 - Set `PAYSTACK_CALLBACK_URL` to the deployed customer app success URL, such as `https://your-domain.example/success`.

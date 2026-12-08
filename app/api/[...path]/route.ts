@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import nodemailer from "nodemailer";
 import { createClient } from "@supabase/supabase-js";
+import {
+  calculateOrderPricing,
+  OrderValidationError,
+  ORDER_PRICES,
+} from "../../../shared/order-pricing.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,8 +18,6 @@ const supabase =
         process.env.SUPABASE_SERVICE_ROLE_KEY,
       )
     : null;
-
-const DELIVERY_FEE = 1500;
 
 const orderStatuses = new Set([
   "new",
@@ -84,7 +87,10 @@ async function sendConfirmation(order: {
 
 async function ordersTableReady() {
   if (!supabase) return false;
-  const { error } = await supabase.from("orders").select("order_id").limit(1);
+  const { error } = await supabase
+    .from("orders")
+    .select("order_id, idempotency_key, authorization_url, request_fingerprint")
+    .limit(1);
   if (error?.code === "PGRST205" || error?.code === "42P01") return false;
   if (error) throw error;
   return true;
@@ -328,12 +334,18 @@ export async function GET(
       const { data, error } = await supabase
         .from("orders")
         .select(
-          "order_id, customer, items, subtotal, delivery_fee, total, status, payment_status, created_at",
+          "order_id, customer, items, subtotal, delivery_fee, total, status, payment_status, created_at, paystack_reference, authorization_url",
         )
         .eq("user_id", user.id)
         .order("created_at", { ascending: false });
       if (error) throw error;
-      return json(request, 200, { orders: data.map(mapOrder) });
+      return json(request, 200, {
+        orders: data.map((order) => ({
+          ...mapOrder(order),
+          paystackReference: order.paystack_reference,
+          authorizationUrl: order.authorization_url,
+        })),
+      });
     } catch (error) {
       console.error(error);
       return json(request, 500, { error: "Unable to retrieve your orders" });
@@ -363,6 +375,56 @@ export async function GET(
     }
   }
 
+  if (route.startsWith("payments/attempt/")) {
+    const idempotencyKey = decodeURIComponent(route.slice("payments/attempt/".length));
+    if (!/^[\da-f]{8}-([\da-f]{4}-){3}[\da-f]{12}$/i.test(idempotencyKey))
+      return json(request, 400, { error: "Invalid payment attempt key" });
+    try {
+      const { data: attempt, error } = await supabase!
+        .from("orders")
+        .select("order_id, payment_status, paystack_reference, authorization_url")
+        .eq("user_id", user.id)
+        .eq("idempotency_key", idempotencyKey)
+        .maybeSingle();
+      if (error) throw error;
+      if (!attempt) return json(request, 404, { error: "Payment attempt not found" });
+      if (attempt.payment_status === "paid")
+        return json(request, 200, { orderId: attempt.order_id, paymentStatus: "paid" });
+      if (!attempt.paystack_reference)
+        return json(request, 502, { error: "Payment attempt is still being prepared. Check again shortly." });
+
+      const { response, result } = await paystack(
+        `/transaction/verify/${encodeURIComponent(attempt.paystack_reference)}`,
+      );
+      if (response.status === 404) {
+        return json(request, 200, {
+          orderId: attempt.order_id,
+          paymentStatus: "pending",
+          reference: attempt.paystack_reference,
+          providerStatus: "not_initialized",
+          authorizationUrl: attempt.authorization_url || undefined,
+        });
+      }
+      if (!response.ok || !result.status || !result.data)
+        return json(request, 502, { error: "Unable to check payment status with Paystack" });
+      if (result.data.status === "success") {
+        const order = await markOrderPaid(attempt.paystack_reference, result.data);
+        if (!order) return json(request, 404, { error: "Order not found" });
+        return json(request, 200, { orderId: order.orderId, paymentStatus: "paid" });
+      }
+      return json(request, 200, {
+        orderId: attempt.order_id,
+        paymentStatus: "pending",
+        reference: attempt.paystack_reference,
+        providerStatus: typeof result.data.status === "string" ? result.data.status : "pending",
+        authorizationUrl: attempt.authorization_url || undefined,
+      });
+    } catch (error) {
+      console.error(error);
+      return json(request, 500, { error: "Unable to recover payment attempt" });
+    }
+  }
+
   if (route.startsWith("payments/verify/")) {
     const reference = decodeURIComponent(
       route.slice("payments/verify/".length),
@@ -376,7 +438,7 @@ export async function GET(
         });
       const { data: owned, error: ownerError } = await supabase!
         .from("orders")
-        .select("order_id")
+        .select("order_id, authorization_url")
         .eq("paystack_reference", reference)
         .eq("user_id", user.id)
         .maybeSingle();
@@ -385,8 +447,17 @@ export async function GET(
       const { response, result } = await paystack(
         `/transaction/verify/${encodeURIComponent(reference)}`,
       );
-      if (!response.ok || !result.status || result.data?.status !== "success")
-        return json(request, 400, { error: "Payment has not been confirmed" });
+      if (!response.ok || !result.status || !result.data)
+        return json(request, 502, { error: "Unable to check payment status with Paystack" });
+      if (result.data.status !== "success") {
+        return json(request, 200, {
+          orderId: owned.order_id,
+          paymentStatus: "pending",
+          reference,
+          providerStatus: typeof result.data.status === "string" ? result.data.status : "pending",
+          authorizationUrl: owned.authorization_url || undefined,
+        });
+      }
       const order = await markOrderPaid(reference, result.data);
       return order
         ? json(request, 200, order)
@@ -419,20 +490,39 @@ export async function POST(
       return json(request, 503, { error: "Paystack is not configured" });
     if (!supabase)
       return json(request, 503, { error: "Supabase is not configured" });
+    const idempotencyKey = request.headers.get("idempotency-key") || "";
+    if (!/^[\da-f]{8}-([\da-f]{4}-){3}[\da-f]{12}$/i.test(idempotencyKey))
+      return json(request, 400, { error: "A valid payment attempt key is required" });
     try {
       if (!(await ordersTableReady()))
         return json(request, 503, {
           error: "Supabase orders table is not ready",
         });
-      const total = Number(body?.total);
-      const subtotal = Number(body?.subtotal);
       const method = body?.customer?.fulfillmentMethod;
-      const submittedDeliveryFee = Number(body?.deliveryFee);
-      const customerName = String(body?.customer?.fullName ?? "").trim();
-      const customerPhone = String(body?.customer?.phone ?? "").trim();
-      const customerAddress = String(body?.customer?.address ?? "").trim();
-      const deliveryDate = String(body?.customer?.deliveryDate ?? "");
-      const deliveryTime = String(body?.customer?.deliveryTime ?? "");
+      const customerName =
+        typeof body?.customer?.fullName === "string"
+          ? body.customer.fullName.trim()
+          : "";
+      const customerPhone =
+        typeof body?.customer?.phone === "string"
+          ? body.customer.phone.trim()
+          : "";
+      const customerAddress =
+        typeof body?.customer?.address === "string"
+          ? body.customer.address.trim()
+          : "";
+      const deliveryDate =
+        typeof body?.customer?.deliveryDate === "string"
+          ? body.customer.deliveryDate
+          : "";
+      const deliveryTime =
+        typeof body?.customer?.deliveryTime === "string"
+          ? body.customer.deliveryTime
+          : "";
+      const specialInstructions =
+        typeof body?.customer?.specialInstructions === "string"
+          ? body.customer.specialInstructions.trim()
+          : "";
       const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(deliveryDate);
       const parsedDate = dateParts
         ? new Date(Date.UTC(Number(dateParts[1]), Number(dateParts[2]) - 1, Number(dateParts[3])))
@@ -454,82 +544,141 @@ export async function POST(
         return json(request, 400, { error: "Select delivery or collection for your order" });
       if (method === "delivery" && !customerAddress)
         return json(request, 400, { error: "A delivery address is required" });
+      if (
+        body?.customer?.specialInstructions !== undefined &&
+        typeof body.customer.specialInstructions !== "string"
+      )
+        return json(request, 400, { error: "Special instructions must be text" });
+      if (specialInstructions.length > 500)
+        return json(request, 400, { error: "Special instructions are too long" });
       if (!validDeliveryDate || !/^([01]\d|2[0-3]):[0-5]\d$/.test(deliveryTime))
         return json(request, 400, { error: "Select a valid preferred date and time" });
 
-      const items = Array.isArray(body?.items) ? body.items : [];
-      const recalculatedSubtotal = items.reduce((sum: number, item: { quantity?: unknown; unitPrice?: unknown }) => {
-        const quantity = Number(item.quantity);
-        const unitPrice = Number(item.unitPrice);
-        if (!Number.isFinite(quantity) || !Number.isFinite(unitPrice) || quantity <= 0 || unitPrice < 0)
-          return Number.NaN;
-        return sum + quantity * unitPrice;
-      }, 0);
-      if (!Number.isFinite(recalculatedSubtotal) || recalculatedSubtotal <= 0)
-        return json(request, 400, { error: "A valid order is required" });
-
-      const recalculatedDeliveryFee = method === "delivery" ? DELIVERY_FEE : 0;
-      const recalculatedTotal = recalculatedSubtotal + recalculatedDeliveryFee;
-      if (
-        !Number.isFinite(subtotal)
-        || !Number.isFinite(submittedDeliveryFee)
-        || !Number.isFinite(total)
-        || Math.round(subtotal) !== Math.round(recalculatedSubtotal)
-        || submittedDeliveryFee !== recalculatedDeliveryFee
-        || Math.round(total) !== Math.round(recalculatedTotal)
-      ) {
-        return json(request, 400, { error: "The order price or delivery fee is invalid" });
+      const { items, subtotal } = calculateOrderPricing(body?.items);
+      const deliveryFee =
+        method === "delivery" ? ORDER_PRICES.deliveryFee : 0;
+      const total = subtotal + deliveryFee;
+      if (!Number.isSafeInteger(total) || !Number.isSafeInteger(total * 100))
+        return json(request, 400, { error: "The order total is invalid" });
+      const customer = {
+        fullName: customerName,
+        phone: customerPhone,
+        email: user.email,
+        address: customerAddress,
+        fulfillmentMethod: method,
+        deliveryDate,
+        deliveryTime,
+        specialInstructions,
+      };
+      const requestFingerprint = crypto
+        .createHash("sha256")
+        .update(JSON.stringify({ customer, items, subtotal, deliveryFee, total }))
+        .digest("hex");
+      const { data: existingOrder, error: existingOrderError } = await supabase
+        .from("orders")
+        .select("order_id, payment_status, paystack_reference, authorization_url, request_fingerprint")
+        .eq("user_id", user.id)
+        .eq("idempotency_key", idempotencyKey)
+        .maybeSingle();
+      if (existingOrderError) throw existingOrderError;
+      if (existingOrder) {
+        if (existingOrder.request_fingerprint !== requestFingerprint)
+          return json(request, 409, { error: "Order details changed. Return to checkout and try again." });
+        if (existingOrder.payment_status === "paid")
+          return json(request, 200, { orderId: existingOrder.order_id, paymentStatus: "paid" });
+        if (existingOrder.authorization_url) {
+          return json(request, 200, {
+            authorizationUrl: existingOrder.authorization_url,
+            reference: existingOrder.paystack_reference,
+            orderId: existingOrder.order_id,
+          });
+        }
       }
-      const orderId = `DMK-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+
+      const orderId = existingOrder?.order_id
+        ?? `DMK-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+      const reference = existingOrder?.paystack_reference || orderId;
+      if (!existingOrder) {
+        const { error: insertError } = await supabase.from("orders").insert({
+          order_id: orderId,
+          user_id: user.id,
+          customer,
+          items,
+          subtotal,
+          delivery_fee: deliveryFee,
+          total,
+          payment_status: "pending",
+          paystack_reference: reference,
+          idempotency_key: idempotencyKey,
+          request_fingerprint: requestFingerprint,
+        });
+        if (insertError?.code === "23505") {
+          return json(request, 409, {
+            error: "This payment attempt is already being prepared. Check its status before trying again.",
+          });
+        }
+        if (insertError) throw insertError;
+      }
+
+      if (existingOrder && !existingOrder.authorization_url) {
+        const { response: verifyResponse, result: verifyResult } = await paystack(
+          `/transaction/verify/${encodeURIComponent(reference)}`,
+        );
+        if (verifyResponse.ok && verifyResult.status && verifyResult.data) {
+          if (verifyResult.data.status === "success") {
+            const paidOrder = await markOrderPaid(reference, verifyResult.data);
+            if (paidOrder)
+              return json(request, 200, { orderId: paidOrder.orderId, paymentStatus: "paid" });
+          }
+          return json(request, 409, {
+            error: "A payment attempt already exists. Check its status again before trying to pay.",
+          });
+        }
+        if (verifyResponse.status !== 404) {
+          return json(request, 502, {
+            error: "Unable to safely resume this payment attempt. Check its status again.",
+          });
+        }
+      }
+
       const { response, result } = await paystack("/transaction/initialize", {
         method: "POST",
         body: JSON.stringify({
           email: user.email,
           amount: Math.round(total * 100),
-          reference: orderId,
+          reference,
           currency: "NGN",
           callback_url: process.env.PAYSTACK_CALLBACK_URL,
           metadata: {
             order_id: orderId,
-            customer_name: body.customer.fullName,
+            customer_name: customer.fullName,
           },
         }),
       });
       if (!response.ok || !result.status)
         return json(request, 502, {
-          error: "Payment provider is temporarily unavailable",
+          error: "Payment setup could not be confirmed. Retry this same attempt before starting another payment.",
         });
-      const stored = {
-        ...body,
-        orderId,
-        userId: user.id,
-        customer: { ...body.customer, email: user.email },
-        subtotal: recalculatedSubtotal,
-        deliveryFee: recalculatedDeliveryFee,
-        total: recalculatedTotal,
-        reference: result.data.reference,
-        paymentStatus: "pending",
-      };
-      const { error } = await supabase
+      const { data: savedOrder, error: saveError } = await supabase
         .from("orders")
-        .insert({
-          order_id: stored.orderId,
-          user_id: stored.userId,
-          customer: stored.customer,
-          items: stored.items,
-          subtotal: stored.subtotal,
-          delivery_fee: stored.deliveryFee,
-          total: stored.total,
-          payment_status: "pending",
-          paystack_reference: stored.reference,
-        });
-      if (error) throw error;
+        .update({
+          paystack_reference: result.data.reference,
+          authorization_url: result.data.authorization_url,
+        })
+        .eq("order_id", orderId)
+        .eq("user_id", user.id)
+        .select("order_id")
+        .maybeSingle();
+      if (saveError) throw saveError;
+      if (!savedOrder) throw new Error("Unable to save payment authorization details");
       return json(request, 200, {
         authorizationUrl: result.data.authorization_url,
         reference: result.data.reference,
         orderId,
       });
     } catch (error) {
+      if (error instanceof OrderValidationError)
+        return json(request, 400, { error: error.message });
       console.error(error);
       return json(request, 500, { error: "Unable to initialize payment" });
     }

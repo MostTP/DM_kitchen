@@ -11,9 +11,29 @@ interface PaymentPageProps {
   total: number
   onNavigate: (screen: Screen) => void
   onPay: () => Promise<void>
+  paymentRecovery: PaymentRecoveryState | null
+  onRetryPaymentVerification: () => void
+  onResumePayment: () => void
+  onReturnToCheckout: () => void
 }
 
-export function PaymentPage({ total, onNavigate, onPay }: PaymentPageProps) {
+export interface PaymentRecoveryState {
+  reference?: string
+  status: 'checking' | 'pending' | 'error'
+  message: string
+  authorizationUrl?: string
+  canReturnToCheckout?: boolean
+}
+
+export function PaymentPage({
+  total,
+  onNavigate,
+  onPay,
+  paymentRecovery,
+  onRetryPaymentVerification,
+  onResumePayment,
+  onReturnToCheckout,
+}: PaymentPageProps) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [agreedToTerms, setAgreedToTerms] = useState(false)
@@ -81,7 +101,49 @@ export function PaymentPage({ total, onNavigate, onPay }: PaymentPageProps) {
         </span>
       </div>
       {error && <p role="alert" className="mx-3 mt-2 text-center text-[10px] text-red-700">{error}</p>}
-      <button className={primaryActionClass} onClick={() => void pay()} disabled={loading || !agreedToTerms}>
+      {paymentRecovery && (
+        <section
+          role={paymentRecovery.status === 'checking' ? 'status' : 'alert'}
+          aria-live="polite"
+          className="mx-4 mt-4 rounded-xl border border-[#f1dfd0] bg-white p-4 text-sm text-[#514740] min-[700px]:mx-auto min-[700px]:w-full min-[700px]:max-w-[680px]"
+        >
+          <p className="font-bold">Payment status</p>
+          <p className="mt-1">{paymentRecovery.message}</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {paymentRecovery.authorizationUrl && (
+              <button
+                type="button"
+                onClick={onResumePayment}
+                className="min-h-10 rounded-full bg-[#ff6b12] px-4 font-semibold text-white"
+              >
+                Resume payment
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRetryPaymentVerification}
+              disabled={paymentRecovery.status === 'checking'}
+              className="min-h-10 rounded-full bg-[#fff0e7] px-4 font-semibold text-[#a94817] disabled:opacity-60"
+            >
+              {paymentRecovery.status === 'checking' ? 'Checking payment…' : 'Check payment status again'}
+            </button>
+            {paymentRecovery.canReturnToCheckout && (
+              <button
+                type="button"
+                onClick={onReturnToCheckout}
+                className="min-h-10 rounded-full border border-[#eee5dd] px-4 font-semibold text-[#514740]"
+              >
+                Return to checkout
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+      <button
+        className={primaryActionClass}
+        onClick={() => void pay()}
+        disabled={loading || !agreedToTerms || Boolean(paymentRecovery)}
+      >
         {loading ? 'Connecting to Paystack…' : <>Continue to Paystack <b className="ml-2">→</b></>}
       </button>
 

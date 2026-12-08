@@ -3,8 +3,8 @@ import type { Session } from '@supabase/supabase-js'
 import { screenPaths } from '../../lib/routes'
 import type { Screen } from '../../types'
 import { supabase } from '../../lib/supabase'
-import type { AccountOrder } from '../../services/orders'
-import { authErrorMessage } from '../../lib/errors'
+import type { AccountOrder, PaymentVerification } from '../../services/orders'
+import { authErrorMessage, publicErrorMessage } from '../../lib/errors'
 import { BottomNav } from '../BottomNav'
 import { BrandLogo } from '../BrandLogo'
 import { Header } from '../Header'
@@ -18,6 +18,8 @@ interface AccountPageProps {
   accountError: string
   onNavigate: (screen: Screen) => void
   onRefresh: () => void
+  onCheckPayment: (order: AccountOrder) => Promise<PaymentVerification>
+  onResumePayment: (authorizationUrl: string) => boolean
   cartCount: number
 }
 
@@ -43,6 +45,8 @@ export function AccountPage({
   accountError,
   onNavigate,
   onRefresh,
+  onCheckPayment,
+  onResumePayment,
   cartCount,
 }: AccountPageProps) {
   const [email, setEmail] = useState('')
@@ -57,6 +61,13 @@ export function AccountPage({
   const [supportPhone, setSupportPhone] = useState('')
   const [supportOrderId, setSupportOrderId] = useState('')
   const [supportComplaint, setSupportComplaint] = useState('')
+  const [checkingPaymentOrderId, setCheckingPaymentOrderId] = useState('')
+  const [paymentCheckResult, setPaymentCheckResult] = useState<{
+    orderId: string
+    message: string
+    authorizationUrl?: string
+    isError?: boolean
+  } | null>(null)
   const displayName = String(
     session?.user.user_metadata.full_name ??
     session?.user.user_metadata.name ??
@@ -78,6 +89,29 @@ export function AccountPage({
     `Complaint: ${supportComplaint.trim()}`,
   ].filter(Boolean).join('\n')
   const supportWhatsAppUrl = `https://wa.me/${supportWhatsAppNumber}?text=${encodeURIComponent(supportMessage)}`
+
+  const checkPayment = async (order: AccountOrder) => {
+    setCheckingPaymentOrderId(order.orderId)
+    setPaymentCheckResult(null)
+    try {
+      const result = await onCheckPayment(order)
+      setPaymentCheckResult({
+        orderId: order.orderId,
+        message: result.paymentStatus === 'paid'
+          ? 'Payment confirmed.'
+          : `Paystack status: ${result.providerStatus}. Check again before starting another payment.`,
+        authorizationUrl: result.paymentStatus === 'pending' ? result.authorizationUrl : undefined,
+      })
+    } catch (error) {
+      setPaymentCheckResult({
+        orderId: order.orderId,
+        message: publicErrorMessage(error, 'Unable to check this payment. Try again.'),
+        isError: true,
+      })
+    } finally {
+      setCheckingPaymentOrderId('')
+    }
+  }
 
   useEffect(() => {
     if (resendCooldown <= 0) return
@@ -243,6 +277,58 @@ export function AccountPage({
                         </span>
                         <strong className="text-base">{money(order.total)}</strong>
                       </div>
+                      {order.paymentStatus === 'pending' && order.status !== 'cancelled' && (
+                        <div className="mt-3 border-t border-[#f1e9e3] pt-3">
+                          <p className="text-xs leading-relaxed text-[#6f6259]">
+                            Payment is not confirmed yet. Check its status before trying to pay again.
+                          </p>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {(order.authorizationUrl ||
+                              (paymentCheckResult?.orderId === order.orderId
+                                ? paymentCheckResult.authorizationUrl
+                                : undefined)) && (
+                              <button
+                                type="button"
+                                className="min-h-10 rounded-full bg-[#ff6b12] px-4 text-xs font-semibold text-white"
+                                onClick={() => {
+                                  const url = order.authorizationUrl ||
+                                    (paymentCheckResult?.orderId === order.orderId
+                                      ? paymentCheckResult.authorizationUrl
+                                      : undefined)
+                                  if (!url) return
+                                  if (!onResumePayment(url)) {
+                                    setPaymentCheckResult({
+                                      orderId: order.orderId,
+                                      message: 'This payment link is invalid. Check its status again.',
+                                      isError: true,
+                                    })
+                                  }
+                                }}
+                              >
+                                Resume payment
+                              </button>
+                            )}
+                            {order.paystackReference && (
+                              <button
+                                type="button"
+                                className="min-h-10 rounded-full bg-[#fff0e7] px-4 text-xs font-semibold text-[#a94817] disabled:opacity-60"
+                                onClick={() => void checkPayment(order)}
+                                disabled={checkingPaymentOrderId === order.orderId}
+                              >
+                                {checkingPaymentOrderId === order.orderId ? 'Checking…' : 'Check payment status'}
+                              </button>
+                            )}
+                          </div>
+                          {paymentCheckResult?.orderId === order.orderId && (
+                            <p
+                              role={paymentCheckResult.isError ? 'alert' : 'status'}
+                              className={`mt-2 text-xs ${paymentCheckResult.isError ? 'text-red-700' : 'text-[#6f6259]'}`}
+                            >
+                              {paymentCheckResult.message}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </article>
                   ))}
                 </div>

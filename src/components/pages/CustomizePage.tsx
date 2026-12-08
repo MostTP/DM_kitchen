@@ -16,6 +16,8 @@ interface CustomizePageProps {
   onProteinQuantityChange: (protein: Protein, quantity: number) => void
   onExtraQuantityChange: (id: ExtraId, quantity: number) => void
   onDrinkQuantityChange: (id: DrinkId, quantity: number) => void
+  plainRiceQuantity: number
+  onPlainRiceQuantityChange: (quantity: number) => void
   cartCount: number
 }
 
@@ -100,7 +102,16 @@ export function CustomizePage(props: CustomizePageProps) {
           </div>
         </section>
       </div>
-      <ScreenLink to="cart" onNavigate={props.onNavigate} className={`${primaryActionClass} shadow-[0_3px_8px_rgba(217,93,42,0.2)]`}>
+      <ScreenLink
+        to="cart"
+        onNavigate={props.onNavigate}
+        onBeforeNavigate={() => {
+          if (proteinQuantities.Chicken === 0 && proteinQuantities.Beef === 0) {
+            props.onPlainRiceQuantityChange(Math.max(1, props.plainRiceQuantity))
+          }
+        }}
+        className={`${primaryActionClass} shadow-[0_3px_8px_rgba(217,93,42,0.2)]`}
+      >
         Add to Cart <b className="ml-2">→</b>
       </ScreenLink>
     </div>

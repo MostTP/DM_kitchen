@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { AccountPage } from "./components/pages/AccountPage";
 import { AdminPage } from "./components/pages/AdminPage";
@@ -13,16 +13,19 @@ import {
   PaymentPage,
   SuccessPage,
 } from "./components/pages/PaymentSuccessPages";
+import type { PaymentRecoveryState } from "./components/pages/PaymentSuccessPages";
 import { buildCartItems, drinkItems, extraItems } from "./data/menu";
 import { supabase } from "./lib/supabase";
 import { getScreenFromPath, screenPaths } from "./lib/routes";
+import { ORDER_PRICES } from "../shared/order-pricing.js";
 import {
   getAccountOrders,
   initializeOrder,
+  getPaymentAttempt,
   createLocalDemoOrder,
   verifyOrder,
 } from "./services/orders";
-import type { AccountOrder } from "./services/orders";
+import type { AccountOrder, PaymentVerification } from "./services/orders";
 import { PublicError, publicErrorMessage } from "./lib/errors";
 import type {
   CustomerDetails,
@@ -35,12 +38,20 @@ import type {
   CartItem,
 } from "./types";
 
-const DELIVERY_FEE = 1500;
+const DELIVERY_FEE = ORDER_PRICES.deliveryFee;
+const PAYMENT_ATTEMPT_STORAGE_KEY = "dmk-payment-attempt-key";
+const PAYMENT_REFERENCE_STORAGE_KEY = "dmk-payment-reference";
+const PAYMENT_AUTH_URL_STORAGE_KEY = "dmk-payment-authorization-url";
+
+function getScreenForCurrentLocation(): Screen {
+  if (typeof window === "undefined") return "home";
+  const params = new URLSearchParams(window.location.search);
+  if (params.has("reference") || params.has("trxref")) return "payment";
+  return getScreenFromPath(window.location.pathname);
+}
 
 function App() {
-  const [screen, setScreen] = useState<Screen>(() =>
-    typeof window === "undefined" ? "home" : getScreenFromPath(window.location.pathname)
-  );
+  const [screen, setScreen] = useState<Screen>(getScreenForCurrentLocation);
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(!supabase);
   const [accountResult, setAccountResult] = useState<{
@@ -66,7 +77,9 @@ function App() {
     drink: 0,
     "table-water": 0,
   });
+  const [plainRiceQuantity, setPlainRiceQuantity] = useState(0);
   const [orderId, setOrderId] = useState("");
+  const [paymentRecovery, setPaymentRecovery] = useState<PaymentRecoveryState | null>(null);
   const [customer, setCustomer] = useState<CustomerDetails>({
     fullName: "",
     phone: "",
@@ -80,11 +93,108 @@ function App() {
   const activeScreen =
     !session && (screen === "checkout" || screen === "payment") ? "track" : screen;
 
-  useEffect(() => {
-    const initialFrame = window.requestAnimationFrame(() => {
-      setScreen(getScreenFromPath(window.location.pathname));
+  const verifyPayment = useCallback(async (reference: string, accessToken: string) => {
+    setScreen("payment");
+    setPaymentRecovery({
+      reference,
+      status: "checking",
+      message: "Checking your payment with Paystack…",
     });
-    const handlePopState = () => setScreen(getScreenFromPath(window.location.pathname));
+    try {
+      const result = await verifyOrder(reference, accessToken);
+      if (result.paymentStatus === "paid") {
+        setOrderId(result.orderId);
+        setRefreshAccount((current) => current + 1);
+        setPaymentRecovery(null);
+        sessionStorage.removeItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_REFERENCE_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+        setScreen("success");
+        return;
+      }
+
+      sessionStorage.setItem(PAYMENT_REFERENCE_STORAGE_KEY, reference);
+      if (result.authorizationUrl) {
+        sessionStorage.setItem(PAYMENT_AUTH_URL_STORAGE_KEY, result.authorizationUrl);
+      }
+      setPaymentRecovery({
+        reference,
+        status: "pending",
+        message: result.providerStatus === "failed" || result.providerStatus === "abandoned"
+          ? "Paystack did not complete this payment. You can resume the same attempt or check its status again."
+          : "Paystack has not confirmed this payment yet. Resume the same attempt or check again before trying to pay.",
+        authorizationUrl: result.authorizationUrl,
+        canReturnToCheckout: ["failed", "abandoned", "not_initialized"].includes(result.providerStatus),
+      });
+      setScreen("payment");
+    } catch (verificationError) {
+      const savedReference = sessionStorage.getItem(PAYMENT_REFERENCE_STORAGE_KEY);
+      const savedAuthorizationUrl = sessionStorage.getItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+      setPaymentRecovery({
+        reference,
+        status: "error",
+        message: publicErrorMessage(
+          verificationError,
+          "We could not confirm your payment. Check its status again before trying to pay.",
+        ),
+        authorizationUrl: savedReference === reference ? savedAuthorizationUrl ?? undefined : undefined,
+      });
+      setScreen("payment");
+    }
+  }, []);
+
+  const recoverPaymentAttempt = useCallback(async (idempotencyKey: string, accessToken: string) => {
+    setScreen("payment");
+    setPaymentRecovery({
+      reference: sessionStorage.getItem(PAYMENT_REFERENCE_STORAGE_KEY) || undefined,
+      status: "checking",
+      message: "Recovering your payment attempt…",
+    });
+    try {
+      const result = await getPaymentAttempt(idempotencyKey, accessToken);
+      if (result.paymentStatus === "paid") {
+        setOrderId(result.orderId);
+        setRefreshAccount((current) => current + 1);
+        setPaymentRecovery(null);
+        sessionStorage.removeItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_REFERENCE_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+        setScreen("success");
+        return;
+      }
+
+      sessionStorage.setItem(PAYMENT_REFERENCE_STORAGE_KEY, result.reference);
+      if (result.authorizationUrl) {
+        sessionStorage.setItem(PAYMENT_AUTH_URL_STORAGE_KEY, result.authorizationUrl);
+      }
+      setPaymentRecovery({
+        reference: result.reference,
+        status: "pending",
+        message: result.providerStatus === "failed" || result.providerStatus === "abandoned"
+          ? "Paystack did not complete this payment. You can resume the same attempt or check its status again."
+          : "Paystack has not confirmed this payment yet. Resume the same attempt or check again before trying to pay.",
+        authorizationUrl: result.authorizationUrl,
+        canReturnToCheckout: ["failed", "abandoned", "not_initialized"].includes(result.providerStatus),
+      });
+    } catch (recoveryError) {
+      const savedReference = sessionStorage.getItem(PAYMENT_REFERENCE_STORAGE_KEY);
+      const savedAuthorizationUrl = sessionStorage.getItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+      setPaymentRecovery({
+        reference: savedReference || undefined,
+        status: "error",
+        message: publicErrorMessage(
+          recoveryError,
+          "We could not recover your payment attempt. Check again before trying to pay.",
+        ),
+        authorizationUrl: savedAuthorizationUrl ?? undefined,
+        canReturnToCheckout: recoveryError instanceof PublicError && recoveryError.message === "Payment attempt not found",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const initialFrame = window.requestAnimationFrame(() => setScreen(getScreenForCurrentLocation()));
+    const handlePopState = () => setScreen(getScreenForCurrentLocation());
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.cancelAnimationFrame(initialFrame);
@@ -153,24 +263,33 @@ function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const reference = params.get("reference") || params.get("trxref");
-    if (!reference || !session) return;
+    if (!session) return;
+    const idempotencyKey = sessionStorage.getItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+    if (!reference && !idempotencyKey) return;
 
-    verifyOrder(reference, session.access_token)
-      .then((order) => {
-        setOrderId(order.orderId);
-        setRefreshAccount((current) => current + 1);
-        setScreen("success");
-      })
-      .catch(() => setScreen("payment"));
-  }, [session]);
+    const frame = window.requestAnimationFrame(() => {
+      if (reference) {
+        void verifyPayment(reference, session.access_token);
+      } else if (idempotencyKey) {
+        void recoverPaymentAttempt(idempotencyKey, session.access_token);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [session, verifyPayment, recoverPaymentAttempt]);
 
-  const cartItems = buildCartItems(rice, plate, proteinQuantities, extraQuantities, drinkQuantities);
+  const cartItems = buildCartItems(rice, plate, proteinQuantities, extraQuantities, drinkQuantities, plainRiceQuantity);
   const subtotal = cartItems.reduce((total, item) => total + item.quantity * item.unitPrice, 0);
   const cartCount = cartItems.reduce((total, item) => total + item.quantity, 0);
   const deliveryFee = customer.fulfillmentMethod === "delivery" ? DELIVERY_FEE : 0;
   const orderTotal = subtotal + deliveryFee;
 
   const navigate = (nextScreen: Screen) => {
+    if (nextScreen === "checkout") {
+      sessionStorage.removeItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+      sessionStorage.removeItem(PAYMENT_REFERENCE_STORAGE_KEY);
+      sessionStorage.removeItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+      setPaymentRecovery(null);
+    }
     if ((nextScreen === "checkout" || nextScreen === "payment") && !session) {
       sessionStorage.setItem("dmk-after-sign-in", "checkout");
       if (window.location.pathname !== screenPaths.track) {
@@ -207,9 +326,58 @@ function App() {
       throw new PublicError("Choose a preferred date and time before placing your order.");
     }
     const demoOrder = await createLocalDemoOrder(orderCustomer, cartItems, deliveryFee);
-    const result = await initializeOrder(demoOrder, session.access_token);
+    const idempotencyKey = sessionStorage.getItem(PAYMENT_ATTEMPT_STORAGE_KEY) || window.crypto.randomUUID();
+    sessionStorage.setItem(PAYMENT_ATTEMPT_STORAGE_KEY, idempotencyKey);
+    const result = await initializeOrder(demoOrder, session.access_token, idempotencyKey);
     setOrderId(result.orderId);
+    if (result.paymentStatus === "paid") {
+      setRefreshAccount((current) => current + 1);
+      setPaymentRecovery(null);
+      sessionStorage.removeItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+      sessionStorage.removeItem(PAYMENT_REFERENCE_STORAGE_KEY);
+      sessionStorage.removeItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+      setScreen("success");
+      return;
+    }
+    if (!result.authorizationUrl) throw new PublicError("Payment setup is still being confirmed. Check payment status before trying again.");
+    if (result.reference) {
+      sessionStorage.setItem(PAYMENT_REFERENCE_STORAGE_KEY, result.reference);
+      sessionStorage.setItem(PAYMENT_AUTH_URL_STORAGE_KEY, result.authorizationUrl);
+    }
     window.location.assign(result.authorizationUrl);
+  };
+
+  const checkAccountPayment = async (order: AccountOrder): Promise<PaymentVerification> => {
+    if (!session) throw new PublicError("Sign in to check this payment.");
+    if (!order.paystackReference) throw new PublicError("This order has no payment reference to check.");
+
+    const result = await verifyOrder(order.paystackReference, session.access_token);
+    if (result.paymentStatus === "paid") {
+      setOrderId(result.orderId);
+      setRefreshAccount((current) => current + 1);
+      setPaymentRecovery(null);
+      if (sessionStorage.getItem(PAYMENT_REFERENCE_STORAGE_KEY) === order.paystackReference) {
+        sessionStorage.removeItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_REFERENCE_STORAGE_KEY);
+        sessionStorage.removeItem(PAYMENT_AUTH_URL_STORAGE_KEY);
+      }
+      navigate("success");
+    }
+    return result;
+  };
+
+  const resumePaystackPayment = (authorizationUrl: string): boolean => {
+    try {
+      const url = new URL(authorizationUrl);
+      if (url.protocol !== "https:" || url.hostname !== "checkout.paystack.com") {
+        return false;
+      }
+      window.location.assign(url.href);
+      return true;
+    } catch (error) {
+      console.error("Unable to resume Paystack payment:", error);
+      return false;
+    }
   };
 
   return (
@@ -249,6 +417,8 @@ function App() {
           onDrinkQuantityChange={(id, quantity) =>
             setDrinkQuantities((current) => ({ ...current, [id]: quantity }))
           }
+          plainRiceQuantity={plainRiceQuantity}
+          onPlainRiceQuantityChange={setPlainRiceQuantity}
           cartCount={cartCount}
         />
       )}
@@ -258,6 +428,10 @@ function App() {
           deliveryFee={deliveryFee}
           onNavigate={navigate}
           onItemQuantityChange={(item: CartItem, quantity: number) => {
+            if (item.id === "rice-plain") {
+              setPlainRiceQuantity(quantity);
+              return;
+            }
             if (item.id === "rice-chicken" || item.id === "rice-beef") {
               const protein = item.id === "rice-chicken" ? "Chicken" : "Beef";
               setProteinQuantities((current) => ({ ...current, [protein]: quantity }));
@@ -283,7 +457,35 @@ function App() {
         />
       )}
       {activeScreen === "payment" && (
-        <PaymentPage total={orderTotal} onNavigate={navigate} onPay={handlePay} />
+        <PaymentPage
+          total={orderTotal}
+          onNavigate={navigate}
+          onPay={handlePay}
+          paymentRecovery={paymentRecovery}
+          onRetryPaymentVerification={() => {
+            if (!session || !paymentRecovery) return;
+            const attemptKey = sessionStorage.getItem(PAYMENT_ATTEMPT_STORAGE_KEY);
+            if (attemptKey) {
+              void recoverPaymentAttempt(attemptKey, session.access_token);
+            } else if (paymentRecovery.reference) {
+              void verifyPayment(paymentRecovery.reference, session.access_token);
+            }
+          }}
+          onResumePayment={() => {
+            if (
+              paymentRecovery?.authorizationUrl &&
+              !resumePaystackPayment(paymentRecovery.authorizationUrl)
+            ) {
+              setPaymentRecovery({
+                ...paymentRecovery,
+                status: "error",
+                message: "This payment link is invalid. Check its status again.",
+                authorizationUrl: undefined,
+              });
+            }
+          }}
+          onReturnToCheckout={() => navigate("checkout")}
+        />
       )}
       {activeScreen === "success" && (
         <SuccessPage orderId={orderId} onNavigate={navigate} />
@@ -300,6 +502,8 @@ function App() {
           accountError={accountResult?.accessToken === session?.access_token ? accountResult?.error ?? "" : ""}
           onNavigate={navigate}
           onRefresh={() => setRefreshAccount((current) => current + 1)}
+          onCheckPayment={checkAccountPayment}
+          onResumePayment={resumePaystackPayment}
           cartCount={cartCount}
         />
       )}

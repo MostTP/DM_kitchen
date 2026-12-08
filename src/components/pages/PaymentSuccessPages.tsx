@@ -20,6 +20,12 @@ export function PaymentPage({ total, onNavigate, onPay }: PaymentPageProps) {
   const [termsOpen, setTermsOpen] = useState(false)
   const [termsRead, setTermsRead] = useState(false)
 
+  const openTerms = () => {
+    setTermsRead(false)
+    setAgreedToTerms(false)
+    setTermsOpen(true)
+  }
+
   const pay = async () => {
     setLoading(true)
     setError('')
@@ -52,19 +58,21 @@ export function PaymentPage({ total, onNavigate, onPay }: PaymentPageProps) {
         <input
           type="checkbox"
           checked={agreedToTerms}
-          disabled={!termsRead}
-          onChange={(event) => setAgreedToTerms(event.target.checked)}
-          className="mt-0.5 h-4 w-4 shrink-0 accent-[#ed6916] disabled:cursor-not-allowed"
+          onChange={(event) => {
+            if (event.target.checked) {
+              openTerms()
+            } else {
+              setAgreedToTerms(false)
+            }
+          }}
+          aria-label="Open Terms and Conditions to read and agree"
+          className="mt-0.5 h-4 w-4 shrink-0 accent-[#ed6916]"
         />
         <span>
           I have read and agree to the{' '}
           <button
             type="button"
-            onClick={() => {
-              setTermsRead(false)
-              setAgreedToTerms(false)
-              setTermsOpen(true)
-            }}
+            onClick={openTerms}
             className="font-bold text-[#e9550b] underline underline-offset-2"
           >
             Terms and Conditions
@@ -79,13 +87,13 @@ export function PaymentPage({ total, onNavigate, onPay }: PaymentPageProps) {
 
       {termsOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-labelledby="terms-modal-title">
-          <div className="flex max-h-[92svh] w-full flex-col overflow-hidden rounded-t-2xl bg-[#fffaf6] shadow-2xl sm:max-w-[780px] sm:rounded-2xl">
+          <div className="flex h-[92svh] max-h-[92svh] w-full flex-col overflow-hidden rounded-t-2xl bg-[#fffaf6] shadow-2xl sm:h-auto sm:max-w-[780px] sm:rounded-2xl">
             <div className="flex shrink-0 items-center justify-between border-b border-[#eee5dd] px-5 py-4">
               <h2 id="terms-modal-title" className="text-lg font-bold text-[#2a201b]">Terms and Conditions</h2>
               <button type="button" onClick={() => setTermsOpen(false)} className="grid h-9 w-9 place-items-center rounded-full bg-[#eee5dd] text-xl" aria-label="Close terms">×</button>
             </div>
             <div
-              className="min-h-0 flex-1 overflow-y-auto"
+              className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain [-webkit-overflow-scrolling:touch]"
               onScroll={(event) => {
                 const element = event.currentTarget
                 if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) setTermsRead(true)

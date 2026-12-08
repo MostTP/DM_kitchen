@@ -118,13 +118,31 @@ export function CheckoutPage({ customer, receiptEmail, onCustomerChange, onFulfi
     <div className={`${screenClass} min-w-0`}>
       <Header title="Checkout" onNavigate={onNavigate} />
       <form id="checkout-form" noValidate onSubmit={handleSubmit} className={`${pageContentClass} w-full min-w-0 px-4 pb-24 pt-3 min-[700px]:mx-auto min-[700px]:my-3 min-[700px]:max-w-[720px] min-[700px]:p-5`}>
-        <fieldset className="min-w-0">
+        <fieldset
+          className="min-w-0"
+          aria-invalid={submitted && Boolean(errors.fulfillmentMethod)}
+          aria-describedby={submitted && errors.fulfillmentMethod ? 'fulfillment-error' : undefined}
+        >
           <legend className="sr-only">Order fulfillment method</legend>
-          <div className="grid h-12 grid-cols-2 gap-2 rounded-xl border border-[#eee3da] p-1">
-            <button type="button" aria-pressed={delivery} onClick={() => onFulfillmentChange('delivery')} className={`flex min-w-0 items-center justify-center gap-2 rounded-lg text-sm ${delivery ? 'border border-[#ff6b1a] bg-[#fff0e7] font-bold text-[#e9550b]' : 'text-[#685f59]'}`}><Icon name="truck" size={16} />Delivery</button>
-            <button type="button" aria-pressed={collection} onClick={() => onFulfillmentChange('collection')} className={`flex min-w-0 items-center justify-center gap-2 rounded-lg text-sm ${collection ? 'border border-[#ff6b1a] bg-[#fff0e7] font-bold text-[#e9550b]' : 'text-[#685f59]'}`}><Icon name="bag" size={16} />Collection</button>
+          <div className={`grid h-12 grid-cols-2 gap-2 rounded-xl border p-1 transition-colors ${submitted && errors.fulfillmentMethod ? 'border-red-600 bg-red-50' : 'border-[#eee3da]'}`}>
+            <button
+              type="button"
+              aria-pressed={delivery}
+              onClick={() => onFulfillmentChange('delivery')}
+              className={`flex min-w-0 items-center justify-center gap-2 rounded-lg border text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#e9550b] ${delivery ? 'border-[#e9550b] bg-[#ff6b12] font-bold text-white shadow-sm' : 'border-transparent text-[#685f59] hover:bg-[#fff0e7]'}`}
+            >
+              <Icon name="truck" size={16} />Delivery
+            </button>
+            <button
+              type="button"
+              aria-pressed={collection}
+              onClick={() => onFulfillmentChange('collection')}
+              className={`flex min-w-0 items-center justify-center gap-2 rounded-lg border text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#e9550b] ${collection ? 'border-[#e9550b] bg-[#ff6b12] font-bold text-white shadow-sm' : 'border-transparent text-[#685f59] hover:bg-[#fff0e7]'}`}
+            >
+              <Icon name="bag" size={16} />Collection
+            </button>
           </div>
-          {submitted && errors.fulfillmentMethod && <p className="mt-1 text-sm text-red-700" role="alert">{errors.fulfillmentMethod}</p>}
+          {submitted && errors.fulfillmentMethod && <p id="fulfillment-error" className="mt-1 text-sm text-red-700" role="alert">{errors.fulfillmentMethod}</p>}
         </fieldset>
         <h3 className="mb-3 mt-5 text-lg font-bold">Customer Details</h3>
         <CheckoutField

@@ -1,5 +1,3 @@
-import { pageContentClass } from '../../styles/classes'
-
 const sections = [
   ['1. About DMK', `DMK – De_Mayor Kitchen is a food and catering business providing freshly prepared meals, food packages, bulk food orders, catering services and related services for individuals, families, students, organisations and special occasions.
 
@@ -55,7 +53,7 @@ Disputes arising from DMK services should first be addressed through reasonable 
 export function TermsContent() {
   return (
     <div>
-      <article className={`${pageContentClass} mx-auto max-w-[840px] px-5 py-5 text-[#514740]`}>
+      <article className="mx-auto max-w-[840px] px-5 py-5 text-[#514740]">
         <div className="mb-6">
           <p className="text-sm font-bold text-[#e9550b]">Effective Date: 20th November 2026</p>
           <h1 className="mt-2 text-2xl font-extrabold text-[#2a201b]">DMK – De_Mayor Kitchen</h1>
